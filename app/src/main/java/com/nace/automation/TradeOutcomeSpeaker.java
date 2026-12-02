@@ -31,10 +31,13 @@ final class TradeOutcomeSpeaker {
 
     private static final class Announcement {
         final String text;
+        /** The same announcement in English, used when the voice for the app language is missing. */
+        final String english;
         final float volume;
 
-        Announcement(String text, float volume) {
+        Announcement(String text, String english, float volume) {
             this.text = text;
+            this.english = english;
             this.volume = volume;
         }
     }
@@ -69,7 +72,8 @@ final class TradeOutcomeSpeaker {
     void speak(boolean successful) {
         enqueue(successful
                 ? AppLanguage.text(context, "Trade successful.", "Tranzacție reușită.", "Operación completada.")
-                : AppLanguage.text(context, "Trade failed.", "Tranzacție eșuată.", "La operación falló."), FULL);
+                : AppLanguage.text(context, "Trade failed.", "Tranzacție eșuată.", "La operación falló."),
+                successful ? "Trade successful." : "Trade failed.", FULL);
     }
 
     /** About five minutes before a window, once everything has been verified. */
@@ -77,13 +81,14 @@ final class TradeOutcomeSpeaker {
         enqueue(AppLanguage.text(context,
                 "NACE automation online. Waiting for the trade.",
                 "Automatizarea NACE este online. Se așteaptă tranzacția.",
-                "Automatización de NACE en línea. Esperando la operación."), STATUS);
+                "Automatización de NACE en línea. Esperando la operación."),
+                "NACE automation online. Waiting for the trade.", STATUS);
     }
 
     /** A new problem that can stop the trade; the reason is already localized. */
-    void speakWarning(String reason) {
+    void speakWarning(String reason, String englishReason) {
         enqueue(AppLanguage.text(context, "Warning! Warning! ", "Atenție! Atenție! ", "¡Atención! ¡Atención! ")
-                + reason, FULL);
+                + reason, "Warning! Warning! " + englishReason, FULL);
     }
 
     /** The warning that was spoken earlier has cleared and automation is ready again. */
@@ -91,13 +96,14 @@ final class TradeOutcomeSpeaker {
         enqueue(AppLanguage.text(context,
                 "Problem solved. NACE automation is online again.",
                 "Problema a fost rezolvată. Automatizarea NACE este din nou online.",
-                "Problema resuelto. La automatización de NACE vuelve a estar en línea."), STATUS);
+                "Problema resuelto. La automatización de NACE vuelve a estar en línea."),
+                "Problem solved. NACE automation is online again.", STATUS);
     }
 
-    private void enqueue(String text, float volume) {
+    private void enqueue(String text, String english, float volume) {
         handler.post(() -> {
             if (closed) return;
-            pending.addLast(new Announcement(text, volume));
+            pending.addLast(new Announcement(text, english, volume));
             if (ready) drain();
         });
     }
@@ -170,13 +176,21 @@ final class TradeOutcomeSpeaker {
                     Log.w(TAG, "Text-to-speech could not select the outcome audio stream");
                     continue;
                 }
-                int language = tts.setLanguage(locale);
-                if (language == TextToSpeech.LANG_MISSING_DATA || language == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    Log.w(TAG, "Text-to-speech language unavailable: " + locale);
-                    DiagnosticLog.log(context, "speech", "VOICE MISSING for " + locale + ": announcement dropped");
-                    continue;
-                }
                 String message = next.text;
+                if (!voiceAvailable(locale)) {
+                    // The voice for the app language is missing: try any installed English voice,
+                    // and if there is none, play an alert tone so the warning is not silent.
+                    Locale english = firstAvailable(Locale.US, Locale.UK, Locale.ENGLISH);
+                    if (english == null) {
+                        DiagnosticLog.log(context, "speech", "VOICE MISSING for " + locale
+                                + " and English: played an alert tone instead. Install voice data in Android settings.");
+                        playAlertTone(next.volume);
+                        continue;
+                    }
+                    DiagnosticLog.change(context, "speech", "voice missing for " + locale + ": speaking in " + english);
+                    tts.setLanguage(english);
+                    message = next.english;
+                }
                 String id = "trade-outcome-" + (++utteranceId);
                 activeUtteranceId = id;
                 activeVolume = next.volume;
@@ -202,6 +216,30 @@ final class TradeOutcomeSpeaker {
                 activeVolume = 0;
                 Log.w(TAG, "Text-to-speech could not announce the outcome", error);
             }
+        }
+    }
+
+    private boolean voiceAvailable(Locale locale) {
+        int language = tts.setLanguage(locale);
+        return language != TextToSpeech.LANG_MISSING_DATA && language != TextToSpeech.LANG_NOT_SUPPORTED;
+    }
+
+    private Locale firstAvailable(Locale... candidates) {
+        for (Locale candidate : candidates) {
+            if (voiceAvailable(candidate)) return candidate;
+        }
+        return null;
+    }
+
+    /** Fallback when no voice is installed: a two-second alert on the alarm stream. */
+    private void playAlertTone(float volume) {
+        try {
+            android.media.ToneGenerator tone = new android.media.ToneGenerator(
+                    AudioManager.STREAM_ALARM, Math.round(100 * volume));
+            tone.startTone(android.media.ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 2000);
+            handler.postDelayed(tone::release, 2500);
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Could not play the alert tone", error);
         }
     }
 

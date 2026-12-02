@@ -64,7 +64,7 @@ final class InternetProbe implements AutoCloseable {
     }
 
     private Network activeNetwork() {
-        return connectivity == null ? null : connectivity.getActiveNetwork();
+        return NetworkRoute.appNetwork(connectivity);
     }
 
     private void finish(Attempt attempt, boolean reachable) {

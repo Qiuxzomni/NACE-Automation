@@ -88,6 +88,7 @@ public final class AutomationService extends Service {
     private static final String EXCHANGE_DNS_ERROR = "The NACE domain could not be resolved. Check the exchange link.";
     private static final String EXCHANGE_UNAVAILABLE = "The NACE exchange page could not be loaded.";
     private static final String INTERNET_DOWN = "Internet is down. Check your Wi-Fi or mobile data.";
+    private static final String NACE_UNREACHABLE = "NACE cannot be reached, but the internet works. The NACE site or the exchange link has a problem.";
     private static final String WAKEUPS_REQUIRED = "Allow scheduled wake-ups in Settings to run automation.";
     private static final String CHECKING_PAIR = "Checking the selected pair before the scheduled run.";
     private static final String STOPPED_BY_USER = "Automation stopped in Settings.";
@@ -299,6 +300,19 @@ public final class AutomationService extends Service {
     private boolean exchangeDnsFailed;
     private Boolean internetAtPageFailure;
     private InternetProbe internetProbe;
+    private NetworkRoute networkRoute;
+    /** When NACE stopped answering on the current network (0 = it answers). */
+    private long naceTroubleSince;
+    private boolean routeTestRunning;
+    private long nextMobileTryAt;
+    private long nextWifiRecheckAt;
+    private long nextTroubleInternetCheckAt;
+    /** While NACE does not answer: does the internet itself work? null = not tested yet. */
+    private Boolean internetWhileNaceDown;
+    private static final long ROUTE_SWITCH_AFTER_MS = 20_000;
+    private static final long MOBILE_RETRY_MS = 120_000;
+    private static final long WIFI_RECHECK_MS = 60_000;
+    private static final long TROUBLE_INTERNET_CHECK_MS = 60_000;
     private AutomationBlockerAlert blockerAlert;
     private DailySchedule.Occurrence failedTradeWindow;
     private String failedTradePair;
@@ -393,6 +407,10 @@ public final class AutomationService extends Service {
         UsagePing.schedule(this);
         loadConfiguration();
         internetProbe = new InternetProbe(this, handler);
+        networkRoute = new NetworkRoute(this, handler, () -> {
+            reloadExchangeForNewRoute();
+            wakeWorker();
+        });
         blockerAlert = new AutomationBlockerAlert(this);
         credentialVault = new CredentialVault(this);
         balanceDay = preferences.getString(BALANCE_DAY, null);
@@ -498,6 +516,7 @@ public final class AutomationService extends Service {
     @Override public void onDestroy() {
         DiagnosticLog.log(this, "service", "destroyed (automation stopped by user: " + automationStopped + ")");
         internetProbe.close();
+        networkRoute.close();
         // Keep a live WARNING visible when the service goes away, unless the user stopped automation.
         blockerAlert.close(automationStopped);
         handler.removeCallbacksAndMessages(null);
@@ -1040,7 +1059,8 @@ public final class AutomationService extends Service {
         }
         AttentionKind kind;
         if (INTERNET_DOWN.equals(issue)) kind = AttentionKind.INTERNET;
-        else if (EXCHANGE_DNS_ERROR.equals(issue) || EXCHANGE_UNAVAILABLE.equals(issue)) kind = AttentionKind.LINK;
+        else if (EXCHANGE_DNS_ERROR.equals(issue) || EXCHANGE_UNAVAILABLE.equals(issue)
+                || NACE_UNREACHABLE.equals(issue)) kind = AttentionKind.LINK;
         else if ("Use Control to sign in to NACE.".equals(issue)
                 || (signInHelp != null && issue.equals(signInHelp))) kind = AttentionKind.LOGIN;
         else if ("Checking the NACE session.".equals(issue)
@@ -1113,6 +1133,7 @@ public final class AutomationService extends Service {
             if (mainFrameFailed) recoverBrowserLoad(elapsed);
             else refreshSession(elapsed);
             checkSignIn(elapsed);
+            checkNetworkRoute(elapsed);
         }
         DailySchedule.Occurrence current = currentOccurrence();
         if (automationStopped) {
@@ -1670,6 +1691,88 @@ public final class AutomationService extends Service {
         dailyBalanceChange = verifiedBalance == null ? null : updateDailyBalance(verifiedBalance);
     }
 
+    /** Placing an order must never be interrupted by a network switch. */
+    private boolean safeToSwitchNetwork() {
+        return !workflowRequest && finalConfirmationBrowser == null
+                && !(activeRun != null && (activeRun.reserved || activeRun.confirmationSent));
+    }
+
+    /**
+     * NACE does not answer on Wi-Fi for 20 s: try mobile data and use it if NACE answers there.
+     * While on mobile data, test NACE over Wi-Fi every minute and go back as soon as it answers.
+     * When nothing helps, test the internet so the warning names the real problem.
+     */
+    private void checkNetworkRoute(long elapsed) {
+        boolean trouble = session == SessionState.UNAVAILABLE || mainFrameFailed;
+        if (!trouble) {
+            naceTroubleSince = 0;
+            internetWhileNaceDown = null;
+        } else if (naceTroubleSince == 0) {
+            naceTroubleSince = elapsed;
+        }
+        if (routeTestRunning || !safeToSwitchNetwork()) return;
+        boolean troubleLasts = trouble && elapsed - naceTroubleSince >= ROUTE_SWITCH_AFTER_MS;
+        if (networkRoute.usingMobile() && elapsed >= nextWifiRecheckAt) {
+            nextWifiRecheckAt = elapsed + WIFI_RECHECK_MS;
+            routeTestRunning = true;
+            networkRoute.reachesNace(networkRoute.defaultNetwork(), exchangeLink.origin, reachable -> {
+                routeTestRunning = false;
+                if (!reachable || !networkRoute.usingMobile() || !safeToSwitchNetwork()) return;
+                DiagnosticLog.log(this, "network", "NACE answers on the normal network again: leaving mobile data");
+                networkRoute.useDefault();
+                reloadExchangeForNewRoute();
+                wakeWorker();
+            });
+            return;
+        }
+        if (!troubleLasts) return;
+        if (!networkRoute.usingMobile() && networkRoute.defaultIsWifi() && elapsed >= nextMobileTryAt) {
+            nextMobileTryAt = elapsed + MOBILE_RETRY_MS;
+            routeTestRunning = true;
+            DiagnosticLog.log(this, "network", "NACE does not answer over Wi-Fi: testing mobile data");
+            networkRoute.testMobile(exchangeLink.origin, reachable -> {
+                routeTestRunning = false;
+                if (reachable && safeToSwitchNetwork() && networkRoute.useMobile()) {
+                    DiagnosticLog.log(this, "network", "USING MOBILE DATA: NACE answers there, not over Wi-Fi");
+                    nextWifiRecheckAt = SystemClock.elapsedRealtime() + WIFI_RECHECK_MS;
+                    reloadExchangeForNewRoute();
+                } else {
+                    if (!networkRoute.usingMobile()) networkRoute.useDefault();
+                    DiagnosticLog.log(this, "network", reachable
+                            ? "mobile data reaches NACE, but an order is in progress: staying on Wi-Fi"
+                            : "NACE does not answer over mobile data either");
+                }
+                wakeWorker();
+            });
+            return;
+        }
+        if (elapsed < nextTroubleInternetCheckAt) return;
+        nextTroubleInternetCheckAt = elapsed + TROUBLE_INTERNET_CHECK_MS;
+        probeInternetWithRetry(INTERNET_PROBE_ATTEMPTS, online -> {
+            if (naceTroubleSince == 0) return;
+            internetWhileNaceDown = online;
+            DiagnosticLog.change(this, "nace-reach", online
+                    ? "NACE does not answer, the internet works" : "NACE does not answer, the internet is down");
+            wakeWorker();
+        });
+    }
+
+    /** After a network switch: load NACE again so it uses the new network. */
+    private void reloadExchangeForNewRoute() {
+        if (browser == null) return;
+        cancelBeforeConfirmation();
+        cancelPairCheck();
+        watchPairPending = viewerOpen;
+        watchPairConfirmed = false;
+        preflightWindow = null;
+        mainFrameFailed = false;
+        reloadDelay = MIN_RELOAD_DELAY_MS;
+        naceTroubleSince = 0;
+        internetWhileNaceDown = null;
+        invalidateSession();
+        browser.loadUrl(exchangeLink.url);
+    }
+
     private void invalidateSession() {
         probeId++;
         probing = false;
@@ -1684,7 +1787,7 @@ public final class AutomationService extends Service {
 
     private boolean networkAvailable() {
         ConnectivityManager manager = getSystemService(ConnectivityManager.class);
-        Network network = manager == null ? null : manager.getActiveNetwork();
+        Network network = NetworkRoute.appNetwork(manager);
         NetworkCapabilities capabilities = network == null ? null : manager.getNetworkCapabilities(network);
         return capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
@@ -2099,6 +2202,7 @@ public final class AutomationService extends Service {
             case EXCHANGE_DNS_ERROR: return AppLanguage.text(context, english, "Domeniul NACE nu a putut fi rezolvat. Verifică linkul platformei.", "No se pudo resolver el dominio de NACE. Comprueba el enlace de la plataforma.");
             case EXCHANGE_UNAVAILABLE: return AppLanguage.text(context, english, "Pagina platformei NACE nu a putut fi încărcată.", "No se pudo cargar la página de la plataforma NACE.");
             case INTERNET_DOWN: return AppLanguage.text(context, english, "Nu există conexiune la internet. Verifică Wi-Fi sau datele mobile.", "No hay conexión a Internet. Comprueba la red Wi-Fi o los datos móviles.");
+            case NACE_UNREACHABLE: return AppLanguage.text(context, english, "NACE nu răspunde, dar internetul funcționează. Site-ul NACE sau linkul platformei are o problemă.", "NACE no responde, pero Internet funciona. El sitio de NACE o el enlace de la plataforma tiene un problema.");
             case WAKEUPS_REQUIRED: return AppLanguage.text(context, english, "Permite activarea programată din Setări pentru a rula automatizarea.", "Permite las activaciones programadas en Ajustes para ejecutar la automatización.");
             case STOPPED_BY_USER: return AppLanguage.text(context, english, "Automatizarea a fost oprită din Setări.", "Automatización detenida desde Ajustes.");
             case STOPPING_AFTER_CONFIRM: return AppLanguage.text(context, english, "Automatizarea este oprită. Se verifică ultima confirmare.", "Automatización detenida. Comprobando la última confirmación.");
@@ -2263,7 +2367,10 @@ public final class AutomationService extends Service {
         switch (effectiveSession(elapsed)) {
             case SIGNED_OUT: return "Use Control to sign in to NACE.";
             case CHECKING: return "Checking the NACE session.";
-            case UNAVAILABLE: return "Could not verify the NACE session. Check your connection and open Watch.";
+            case UNAVAILABLE:
+                if (Boolean.FALSE.equals(internetWhileNaceDown)) return INTERNET_DOWN;
+                if (Boolean.TRUE.equals(internetWhileNaceDown)) return NACE_UNREACHABLE;
+                return "Could not verify the NACE session. Check your connection and open Watch.";
             default: return !liveAccountVerified ? "Open Control and check that you are using a live account." : null;
         }
     }
@@ -2323,7 +2430,9 @@ public final class AutomationService extends Service {
             lastStatusLive = true;
         }
         String detail = manualControl ? localize(this, "Control is open. Scheduled automation is paused.")
-                : issue != null && !heldIssue ? localize(this, issue) : pair;
+                : issue != null && !heldIssue ? localize(this, issue)
+                : networkRoute.usingMobile() ? pair + " · " + AppLanguage.text(this, "using mobile data", "pe date mobile", "con datos móviles")
+                : pair;
         if (!manualControl && !automationStopped) {
             DailySchedule.Occurrence next = nextScheduledWindow();
             if (next != null) {
@@ -2378,7 +2487,7 @@ public final class AutomationService extends Service {
         DiagnosticLog.change(this, "warning", "WARNING for " + occurrence.start + " " + tradePair + ": " + issue);
         // A new problem is also spoken once: "Warning! Warning!" + the reason.
         if (blockerAlert.report(key, occurrence.displayLabel(ZoneId.systemDefault()), tradePair, reason)) {
-            outcomeSpeaker.speakWarning(reason);
+            outcomeSpeaker.speakWarning(reason, issue);
         }
     }
 
